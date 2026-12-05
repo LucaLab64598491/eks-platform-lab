@@ -4,13 +4,19 @@ resource "helm_release" "kube_prometheus_stack" {
   chart            = "kube-prometheus-stack"
   version          = "67.4.0"
   namespace        = "monitoring"
-  create_namespace = true
+  create_namespace = false
   timeout          = 600
+
+  depends_on = [kubectl_manifest.grafana_external_secret]
 
   values = [
     yamlencode({
       grafana = {
-        adminPassword = "admin"
+        admin = {
+          existingSecret = "grafana-admin-credentials"
+          userKey        = "admin-user"
+          passwordKey    = "admin-password"
+        }
         resources = {
           requests = { cpu = "100m", memory = "256Mi" }
           limits   = { memory = "512Mi" }
