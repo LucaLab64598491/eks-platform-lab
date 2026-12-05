@@ -1,6 +1,6 @@
 # AWS EKS Platform Engineering Lab (`eks-platform-lab`)
 
-A modular, multi-layer Infrastructure as Code (IaC) reference implementation provisioning a production-patterned **Amazon EKS (Kubernetes v1.37)** cluster, AWS Network Load Balancer ingress, and full-stack Prometheus/Grafana observability using **Terraform** and **Helm**.
+A modular, multi-layer Infrastructure as Code (IaC) reference implementation provisioning a production-patterned **Amazon EKS (Kubernetes v1.37)** cluster, **Envoy Gateway (Kubernetes Gateway API)** backed by an AWS Network Load Balancer, and full-stack Prometheus/Grafana observability using **Terraform** and **Helm**.
 
 ---
 
@@ -20,7 +20,7 @@ flowchart TB
             subgraph Priv["Private Subnets (2 AZs)"]
                 subgraph EKS["EKS 1.37 Managed Node Group (EC2 Spot: t3.medium / t3a.medium)"]
                     Core["Core Add-ons<br/>vpc-cni · coredns · kube-proxy · eks-pod-identity-agent"]
-                    Ing["ingress-nginx<br/>(Layer 2 Helm)"]
+                    Ing["Envoy Gateway<br/>Gateway API (Layer 2 Helm)"]
                     Obs["kube-prometheus-stack<br/>Prometheus · Grafana (Layer 2 Helm)"]
                 end
             end
@@ -49,7 +49,7 @@ eks-platform-lab/
 │   └── outputs.tf              # Exports region, cluster endpoint, CA data, and kubectl helper
 ├── 02-platform-addons/         # Layer 2: In-Cluster Platform Services (via Helm)
 │   ├── providers.tf            # Reads Layer 1 remote state; dynamic EKS auth for Helm/K8s
-│   ├── ingress.tf              # ingress-nginx controller + internet-facing AWS NLB
+│   ├── gateway.tf              # Envoy Gateway + GatewayClass/Gateway + internet-facing AWS NLB
 │   └── observability.tf        # kube-prometheus-stack (Prometheus + Grafana)
 ├── docs/
 │   └── grafana_k8s_overview.png
@@ -66,6 +66,7 @@ eks-platform-lab/
   * Worker nodes run on **EC2 Spot** capacity (`t3.medium` / `t3a.medium` across two Availability Zones) to cut compute costs by ~60–70% while maintaining multi-AZ resilience.
   * VPC uses a **single NAT Gateway** (`single_nat_gateway = true`) for private subnet outbound traffic, avoiding redundant per-AZ NAT charges in non-production environments.
 * **Zero-Static-Credential Authentication:** Layer 2 dynamically authenticates `helm` and `kubernetes` providers against the EKS API via `data.aws_eks_cluster_auth` and `terraform_remote_state`—eliminating hardcoded kubeconfig dependencies.
+* **Kubernetes Gateway API over Legacy Ingress:** Uses **Envoy Gateway** (`GatewayClass`, `Gateway`, `EnvoyProxy`) instead of the retired `kubernetes/ingress-nginx` controller (archived March 2026), providing role-oriented traffic management and clean separation between cluster-level NLB infrastructure and application `HTTPRoute`s.
 * **Right-Sized Observability:** `kube-prometheus-stack` is tuned with explicit CPU/memory requests (`100m`/`256Mi` for Grafana, `200m`/`512Mi` for Prometheus) and a 2-day retention window so Prometheus and Grafana run smoothly alongside ingress and cluster DaemonSets without memory pressure.
 * **Automated IaC Quality & Security Gates:** GitHub Actions runs `terraform fmt -check`, `terraform validate`, `tflint`, and `trivy` configuration scanning across both layers on every push and pull request.
 
@@ -105,7 +106,7 @@ kubectl get nodes -o wide
 ```
 
 ### 3. Bootstrap Layer 2 (`02-platform-addons`)
-Deploys `ingress-nginx` (automatically provisioning an AWS Network Load Balancer) and `kube-prometheus-stack` (~3–4 minutes):
+Deploys **Envoy Gateway** (creating `GatewayClass`, `Gateway`, and an internet-facing AWS Network Load Balancer) and `kube-prometheus-stack` (~3–4 minutes):
 
 ```bash
 cd ../02-platform-addons
@@ -113,9 +114,10 @@ terraform init
 terraform apply
 ```
 
-Verify ingress controller NLB provisioning and monitoring pods:
+Verify Gateway NLB provisioning and monitoring pods:
 ```bash
-kubectl get svc -n ingress-nginx
+kubectl get gateway -n envoy-gateway-system
+kubectl get svc -n envoy-gateway-system
 kubectl get pods -n monitoring
 ```
 
