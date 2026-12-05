@@ -70,7 +70,7 @@ eks-platform-lab/
 │   ├── secrets.tf              # External Secrets Operator + EKS Pod Identity + SSM Parameter Store
 │   └── observability.tf        # kube-prometheus-stack (Prometheus + Grafana)
 ├── 03-workloads/               # Layer 3: GitOps-Managed Application Workloads
-│   └── podinfo/                # Deployment, Service, HTTPRoute, HPA, PDB, NetworkPolicy
+│   └── podinfo/                # Deployment, Service, HTTPRoute, HPA, PDB, NetworkPolicy, ServiceMonitor
 ├── docs/
 │   └── grafana_k8s_overview.png
 └── README.md
@@ -174,6 +174,19 @@ kubectl port-forward -n argocd svc/argocd-server 8080:80
 ```
 
 ![Grafana Kubernetes Cluster Overview](docs/grafana_k8s_overview.png)
+
+---
+
+## Production Hardening & Trade-offs
+
+This repository intentionally optimizes for **fast spin-up/teardown and minimal AWS spend** while keeping production patterns intact. In a multi-team production environment, the following trade-offs would be hardened:
+
+| Area | Lab Choice (FinOps / Simplicity) | Production Hardening Path |
+| :--- | :--- | :--- |
+| **Node Autoscaling** | EKS Managed Node Group (EC2 Spot, `1–3` nodes) | **Karpenter** for fast bin-packing, multi-architecture Graviton consolidation, and Spot-to-On-Demand fallback |
+| **TLS & DNS** | Gateway API HTTP (`:80`) on AWS NLB | **ExternalDNS** + **cert-manager** (or ACM) with HTTPS (`:443`) listener and HTTP→HTTPS redirect on `Gateway` |
+| **EKS API Endpoint** | Public endpoint (`cluster_endpoint_public_access = true`) | Private-only endpoint (`cluster_endpoint_private_access = true`) behind AWS Client VPN / bastion or CI runner in VPC |
+| **VPC Egress & Logs** | Single NAT Gateway; VPC Flow Logs disabled | Per-AZ NAT Gateways for AZ-fault isolation; VPC Flow Logs to S3/CloudWatch |
 
 ---
 

@@ -24,7 +24,8 @@ resource "helm_release" "kube_prometheus_stack" {
       }
       prometheus = {
         prometheusSpec = {
-          retention = "2d"
+          retention                               = "2d"
+          serviceMonitorSelectorNilUsesHelmValues = false
           resources = {
             requests = { cpu = "200m", memory = "512Mi" }
             limits   = { memory = "1Gi" }
