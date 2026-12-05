@@ -1,3 +1,8 @@
+output "aws_region" {
+  description = "AWS region where the cluster is deployed"
+  value       = var.aws_region
+}
+
 output "cluster_name" {
   value = module.eks.cluster_name
 }

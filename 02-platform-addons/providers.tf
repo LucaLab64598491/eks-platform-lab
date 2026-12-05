@@ -26,7 +26,7 @@ data "terraform_remote_state" "cluster" {
 }
 
 provider "aws" {
-  region = "eu-central-1"
+  region = try(data.terraform_remote_state.cluster.outputs.aws_region, "eu-central-1")
 }
 
 data "aws_eks_cluster_auth" "this" {

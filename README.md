@@ -8,21 +8,52 @@ A modular, multi-layer Infrastructure as Code (IaC) reference implementation pro
 
 To mirror enterprise Platform Engineering practices and enforce clean blast-radius separation, the infrastructure is split into two decoupled Terraform state layers:
 
+```mermaid
+flowchart TB
+    subgraph AWS["AWS Cloud (eu-central-1)"]
+        subgraph VPC["Multi-AZ VPC (10.0.0.0/16)"]
+            subgraph Pub["Public Subnets (2 AZs)"]
+                IGW["Internet Gateway"]
+                NAT["Single NAT Gateway"]
+                NLB["AWS Network Load Balancer<br/>(internet-facing)"]
+            end
+            subgraph Priv["Private Subnets (2 AZs)"]
+                subgraph EKS["EKS 1.37 Managed Node Group (EC2 Spot: t3.medium / t3a.medium)"]
+                    Core["Core Add-ons<br/>vpc-cni · coredns · kube-proxy · eks-pod-identity-agent"]
+                    Ing["ingress-nginx<br/>(Layer 2 Helm)"]
+                    Obs["kube-prometheus-stack<br/>Prometheus · Grafana (Layer 2 Helm)"]
+                end
+            end
+        end
+        CP["EKS Control Plane (v1.37)"]
+    end
+
+    TF1["01-cluster<br/>(Layer 1 Terraform State)"] -->|provisions| VPC
+    TF1 -->|provisions| CP
+    TF1 -->|outputs & remote state| TF2["02-platform-addons<br/>(Layer 2 Terraform State)"]
+    TF2 -->|deploys via Helm| Ing
+    TF2 -->|deploys via Helm| Obs
+    IGW --> NLB --> Ing
+    Priv -->|outbound via| NAT --> IGW
+```
+
 ```text
 eks-platform-lab/
+├── .github/workflows/
+│   └── ci.yml                  # Terraform fmt, validate, tflint, and Trivy IaC scan
 ├── 01-cluster/                 # Layer 1: Core Cloud & Kubernetes Control Plane
 │   ├── versions.tf             # Terraform & AWS provider constraints + default tags
 │   ├── variables.tf            # Region & cluster configuration variables
 │   ├── vpc.tf                  # Multi-AZ VPC (2 public + 2 private subnets, single NAT GW)
 │   ├── eks.tf                  # EKS 1.37 control plane, Pod Identity, Spot Managed Node Group
-│   └── outputs.tf              # Exports cluster endpoint, CA data, and kubectl helper
-│
+│   └── outputs.tf              # Exports region, cluster endpoint, CA data, and kubectl helper
 ├── 02-platform-addons/         # Layer 2: In-Cluster Platform Services (via Helm)
 │   ├── providers.tf            # Reads Layer 1 remote state; dynamic EKS auth for Helm/K8s
 │   ├── ingress.tf              # ingress-nginx controller + internet-facing AWS NLB
 │   └── observability.tf        # kube-prometheus-stack (Prometheus + Grafana)
-│
-└── docs/                       # Architecture notes & Grafana telemetry screenshots
+├── docs/
+│   └── grafana_k8s_overview.png
+└── README.md
 ```
 
 ---
@@ -30,12 +61,13 @@ eks-platform-lab/
 ## Key Design Decisions
 
 * **State & Lifecycle Separation (`01-cluster` vs. `02-platform-addons`):** Decoupling core AWS networking/compute from Kubernetes Helm releases prevents Terraform provider circular dependencies during initial cluster creation and allows platform add-ons to iterate independently.
-* **EKS Standard Support Alignment (v1.37):** Deployed on Kubernetes `1.37` (Amazon Linux 2023 nodes with `containerd`) to remain inside AWS's Standard Support tier ($0.10/hr control plane) and avoid Extended Support surcharges ($0.60/hr).
+* **EKS Standard Support Alignment (v1.37):** Deployed on Kubernetes `1.37` (Amazon Linux 2023 nodes with `containerd`) to remain inside AWS's Standard Support tier (\$0.10/hr control plane) and avoid Extended Support surcharges (\$0.60/hr).
 * **FinOps-Conscious Compute & Networking:**
   * Worker nodes run on **EC2 Spot** capacity (`t3.medium` / `t3a.medium` across two Availability Zones) to cut compute costs by ~60–70% while maintaining multi-AZ resilience.
   * VPC uses a **single NAT Gateway** (`single_nat_gateway = true`) for private subnet outbound traffic, avoiding redundant per-AZ NAT charges in non-production environments.
 * **Zero-Static-Credential Authentication:** Layer 2 dynamically authenticates `helm` and `kubernetes` providers against the EKS API via `data.aws_eks_cluster_auth` and `terraform_remote_state`—eliminating hardcoded kubeconfig dependencies.
-* **Right-Sized Observability:** `kube-prometheus-stack` is tuned with explicit CPU/memory requests and a 2-day retention window so Prometheus and Grafana run smoothly alongside ingress and security DaemonSets (`amazon-guardduty`, `aws-node`, `coredns`) without memory pressure.
+* **Right-Sized Observability:** `kube-prometheus-stack` is tuned with explicit CPU/memory requests (`100m`/`256Mi` for Grafana, `200m`/`512Mi` for Prometheus) and a 2-day retention window so Prometheus and Grafana run smoothly alongside ingress and cluster DaemonSets without memory pressure.
+* **Automated IaC Quality & Security Gates:** GitHub Actions runs `terraform fmt -check`, `terraform validate`, `tflint`, and `trivy` configuration scanning across both layers on every push and pull request.
 
 ---
 
@@ -94,6 +126,8 @@ kubectl port-forward -n monitoring svc/kube-prometheus-stack-grafana 3000:80
 ```
 Open `http://localhost:3000` and navigate to **Dashboards → Kubernetes / Compute Resources / Cluster**.
 
+![Grafana Kubernetes Cluster Overview](docs/grafana_k8s_overview.png)
+
 ---
 
 ## Clean Teardown (Cost Guardrail)
@@ -112,6 +146,7 @@ terraform destroy
 
 ## Roadmap / Next Iterations
 
-* [ ] Add Layer 3 (`03-workloads/`) with a sample microservice, `Ingress` routing rule, and `HorizontalPodAutoscaler` (HPA) backed by `metrics-server`
-* [ ] Migrate local Terraform state to a remote S3 backend with DynamoDB state locking
-* [ ] Integrate ExternalDNS and cert-manager for automated TLS termination on the NLB
+* [x] Add GitHub Actions CI (`terraform fmt`, `validate`, `tflint`, `trivy`)
+* [ ] Add GitOps with **ArgoCD** + sample microservice (`03-workloads/`), `Ingress`, `metrics-server` + HPA, `PodDisruptionBudget`, and `NetworkPolicy`
+* [ ] Wire **External Secrets Operator (ESO)** with **EKS Pod Identity** to pull Grafana/app secrets from AWS Secrets Manager
+* [ ] Migrate local Terraform state to a remote S3 backend with state locking
