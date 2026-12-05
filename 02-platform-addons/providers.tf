@@ -1,5 +1,11 @@
 terraform {
-  required_version = ">= 1.6.0"
+  required_version = ">= 1.10.0"
+
+  backend "s3" {
+    key          = "02-platform-addons/terraform.tfstate"
+    encrypt      = true
+    use_lockfile = true
+  }
 
   required_providers {
     aws = {
@@ -26,10 +32,12 @@ terraform {
 }
 
 data "terraform_remote_state" "cluster" {
-  backend = "local"
+  backend = "s3"
 
   config = {
-    path = "../01-cluster/terraform.tfstate"
+    bucket = var.state_bucket
+    key    = "01-cluster/terraform.tfstate"
+    region = var.aws_region
   }
 }
 

@@ -50,14 +50,20 @@ flowchart TB
 eks-platform-lab/
 ├── .github/workflows/
 │   └── ci.yml                  # Terraform fmt, validate, tflint, and Trivy IaC scan
+├── 00-bootstrap/               # Layer 0: S3 Remote State Bucket (native S3 locking)
+│   ├── versions.tf             # Terraform & AWS provider constraints
+│   ├── variables.tf            # Region & bucket prefix variables
+│   ├── main.tf                 # Versioned, encrypted, private S3 state bucket
+│   └── outputs.tf              # Exports bucket name & backend init helpers
 ├── 01-cluster/                 # Layer 1: Core Cloud & Kubernetes Control Plane
-│   ├── versions.tf             # Terraform & AWS provider constraints + default tags
+│   ├── versions.tf             # Terraform >= 1.10, S3 backend, AWS provider & default tags
 │   ├── variables.tf            # Region & cluster configuration variables
 │   ├── vpc.tf                  # Multi-AZ VPC (2 public + 2 private subnets, single NAT GW)
 │   ├── eks.tf                  # EKS 1.37 control plane, Pod Identity, Spot Managed Node Group
 │   └── outputs.tf              # Exports region, cluster endpoint, CA data, and kubectl helper
 ├── 02-platform-addons/         # Layer 2: In-Cluster Platform Services (via Helm)
-│   ├── providers.tf            # Reads Layer 1 remote state; dynamic EKS auth for Helm/K8s
+│   ├── providers.tf            # S3 remote state + dynamic EKS auth for Helm/K8s/kubectl
+│   ├── variables.tf            # Remote state bucket & region variables
 │   ├── gateway.tf              # Envoy Gateway + GatewayClass/Gateway + internet-facing AWS NLB
 │   ├── gitops.tf               # ArgoCD + root Application bootstrapping 03-workloads/
 │   ├── metrics-server.tf       # Kubernetes metrics-server for HPA & kubectl top
@@ -74,7 +80,7 @@ eks-platform-lab/
 
 ## Key Design Decisions
 
-* **State & Lifecycle Separation (`01-cluster` vs. `02-platform-addons`):** Decoupling core AWS networking/compute from Kubernetes Helm releases prevents Terraform provider circular dependencies during initial cluster creation and allows platform add-ons to iterate independently.
+* **State & Lifecycle Separation (`00-bootstrap` → `01-cluster` → `02-platform-addons`):** Decoupling core AWS networking/compute from Kubernetes Helm releases prevents Terraform provider circular dependencies during initial cluster creation and allows platform add-ons to iterate independently. Both layers use an S3 remote backend with Terraform 1.10+ native S3 state locking (`use_lockfile = true`), eliminating DynamoDB table overhead.
 * **EKS Standard Support Alignment (v1.37):** Deployed on Kubernetes `1.37` (Amazon Linux 2023 nodes with `containerd`) to remain inside AWS's Standard Support tier (\$0.10/hr control plane) and avoid Extended Support surcharges (\$0.60/hr).
 * **FinOps-Conscious Compute & Networking:**
   * Worker nodes run on **EC2 Spot** capacity (`t3.medium` / `t3a.medium` across two Availability Zones) to cut compute costs by ~60–70% while maintaining multi-AZ resilience.
@@ -91,7 +97,7 @@ eks-platform-lab/
 ## Prerequisites
 
 * **AWS CLI v2** configured with an active IAM / AWS SSO profile
-* **Terraform** `>= 1.6.0`
+* **Terraform** `>= 1.10.0` (required for native S3 `use_lockfile` state locking)
 * **kubectl** `>= 1.31`
 * **Helm** `>= 3.14`
 
@@ -106,12 +112,21 @@ aws sso login
 aws sts get-caller-identity
 ```
 
-### 2. Provision Layer 1 (`01-cluster`)
+### 2. Bootstrap Remote State (`00-bootstrap`) — One-Time
+Creates the encrypted, versioned S3 bucket for Terraform remote state:
+```bash
+cd 00-bootstrap
+terraform init
+terraform apply
+STATE_BUCKET=$(terraform output -raw state_bucket_name)
+```
+
+### 3. Provision Layer 1 (`01-cluster`)
 Builds the VPC, IAM roles, EKS 1.37 control plane, core EKS add-ons (`vpc-cni`, `coredns`, `kube-proxy`, `eks-pod-identity-agent`), and Spot worker nodes (~10–12 minutes):
 
 ```bash
-cd 01-cluster
-terraform init
+cd ../01-cluster
+terraform init -backend-config="bucket=${STATE_BUCKET}" -backend-config="region=eu-central-1"
 terraform apply
 ```
 
@@ -121,13 +136,13 @@ aws eks update-kubeconfig --region eu-central-1 --name luca-eks-lab
 kubectl get nodes -o wide
 ```
 
-### 3. Bootstrap Layer 2 (`02-platform-addons`)
-Deploys **Envoy Gateway** (creating `GatewayClass`, `Gateway`, and an internet-facing AWS Network Load Balancer), **ArgoCD** (which automatically syncs `03-workloads/podinfo`), **metrics-server**, and **kube-prometheus-stack** (~4–5 minutes):
+### 4. Bootstrap Layer 2 (`02-platform-addons`)
+Deploys **Envoy Gateway** (creating `GatewayClass`, `Gateway`, and an internet-facing AWS Network Load Balancer), **ArgoCD** (which automatically syncs `03-workloads/podinfo`), **metrics-server**, **External Secrets Operator**, and **kube-prometheus-stack** (~3–4 minutes):
 
 ```bash
 cd ../02-platform-addons
-terraform init
-terraform apply
+terraform init -backend-config="bucket=${STATE_BUCKET}" -backend-config="region=eu-central-1"
+terraform apply -var="state_bucket=${STATE_BUCKET}"
 ```
 
 Verify Gateway NLB provisioning, ArgoCD sync, and workload health:
@@ -144,7 +159,7 @@ NLB_HOST=$(kubectl get gateway public-gateway -n envoy-gateway-system -o jsonpat
 curl -i "http://${NLB_HOST}/"
 ```
 
-### 4. Access Grafana & ArgoCD UIs
+### 5. Access Grafana & ArgoCD UIs
 Retrieve the ESO-synced Grafana admin password and port-forward Grafana (`admin`):
 ```bash
 kubectl -n monitoring get secret grafana-admin-credentials -o jsonpath="{.data.admin-password}" | base64 -d
@@ -181,4 +196,4 @@ terraform destroy
 * [x] Add GitHub Actions CI (`terraform fmt`, `validate`, `tflint`, `trivy`)
 * [x] Add GitOps with **ArgoCD** + sample microservice (`03-workloads/`), `HTTPRoute`, `metrics-server` + HPA, `PodDisruptionBudget`, and `NetworkPolicy`
 * [x] Wire **External Secrets Operator (ESO)** with **EKS Pod Identity** to pull Grafana credentials from AWS SSM Parameter Store
-* [ ] Migrate local Terraform state to a remote S3 backend with state locking
+* [x] Migrate local Terraform state to a remote S3 backend with native S3 state locking (`use_lockfile = true`)
