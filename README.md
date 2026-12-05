@@ -195,6 +195,8 @@ This repository intentionally optimizes for **fast spin-up/teardown and minimal 
 Always destroy **Layer 2 first** so Kubernetes cleanly deletes the AWS Network Load Balancer and its attached security groups before Terraform removes the underlying VPC:
 
 ```bash
+# 00-bootstrap is intentionally retained across lab teardowns until the lab gets retired permanently.
+
 cd 02-platform-addons
 terraform destroy
 
@@ -204,9 +206,3 @@ terraform destroy
 
 ---
 
-## Roadmap / Next Iterations
-
-* [x] Add GitHub Actions CI (`terraform fmt`, `validate`, `tflint`, `trivy`)
-* [x] Add GitOps with **ArgoCD** + sample microservice (`03-workloads/`), `HTTPRoute`, `metrics-server` + HPA, `PodDisruptionBudget`, and `NetworkPolicy`
-* [x] Wire **External Secrets Operator (ESO)** with **EKS Pod Identity** to pull Grafana credentials from AWS SSM Parameter Store
-* [x] Migrate local Terraform state to a remote S3 backend with native S3 state locking (`use_lockfile = true`)
