@@ -1,6 +1,6 @@
 # AWS EKS Platform Engineering Lab (`eks-platform-lab`)
 
-A modular, multi-layer Infrastructure as Code (IaC) reference implementation provisioning a production-patterned **Amazon EKS (Kubernetes v1.37)** cluster, **Envoy Gateway (Kubernetes Gateway API)** backed by an AWS Network Load Balancer, and full-stack Prometheus/Grafana observability using **Terraform** and **Helm**.
+A modular, multi-layer Infrastructure as Code (IaC) and GitOps reference implementation provisioning a production-patterned **Amazon EKS (Kubernetes v1.37)** cluster, **Envoy Gateway (Kubernetes Gateway API)** backed by an AWS Network Load Balancer, **ArgoCD** continuous delivery, and full-stack Prometheus/Grafana observability using **Terraform**, **Helm**, and **Kubernetes manifests**.
 
 ---
 
@@ -22,6 +22,8 @@ flowchart TB
                     Core["Core Add-ons<br/>vpc-cni · coredns · kube-proxy · eks-pod-identity-agent"]
                     Ing["Envoy Gateway<br/>Gateway API (Layer 2 Helm)"]
                     Obs["kube-prometheus-stack<br/>Prometheus · Grafana (Layer 2 Helm)"]
+                    GitOps["ArgoCD + metrics-server<br/>(Layer 2 Helm)"]
+                    App["podinfo (03-workloads)<br/>HTTPRoute · HPA · PDB · NetPol"]
                 end
             end
         end
@@ -33,7 +35,9 @@ flowchart TB
     TF1 -->|outputs & remote state| TF2["02-platform-addons<br/>(Layer 2 Terraform State)"]
     TF2 -->|deploys via Helm| Ing
     TF2 -->|deploys via Helm| Obs
-    IGW --> NLB --> Ing
+    TF2 -->|deploys via Helm| GitOps
+    GitOps -->|syncs from Git| App
+    IGW --> NLB --> Ing -->|HTTPRoute| App
     Priv -->|outbound via| NAT --> IGW
 ```
 
@@ -50,7 +54,11 @@ eks-platform-lab/
 ├── 02-platform-addons/         # Layer 2: In-Cluster Platform Services (via Helm)
 │   ├── providers.tf            # Reads Layer 1 remote state; dynamic EKS auth for Helm/K8s
 │   ├── gateway.tf              # Envoy Gateway + GatewayClass/Gateway + internet-facing AWS NLB
+│   ├── gitops.tf               # ArgoCD + root Application bootstrapping 03-workloads/
+│   ├── metrics-server.tf       # Kubernetes metrics-server for HPA & kubectl top
 │   └── observability.tf        # kube-prometheus-stack (Prometheus + Grafana)
+├── 03-workloads/               # Layer 3: GitOps-Managed Application Workloads
+│   └── podinfo/                # Deployment, Service, HTTPRoute, HPA, PDB, NetworkPolicy
 ├── docs/
 │   └── grafana_k8s_overview.png
 └── README.md
@@ -67,6 +75,7 @@ eks-platform-lab/
   * VPC uses a **single NAT Gateway** (`single_nat_gateway = true`) for private subnet outbound traffic, avoiding redundant per-AZ NAT charges in non-production environments.
 * **Zero-Static-Credential Authentication:** Layer 2 dynamically authenticates `helm` and `kubernetes` providers against the EKS API via `data.aws_eks_cluster_auth` and `terraform_remote_state`—eliminating hardcoded kubeconfig dependencies.
 * **Kubernetes Gateway API over Legacy Ingress:** Uses **Envoy Gateway** (`GatewayClass`, `Gateway`, `EnvoyProxy`) instead of the retired `kubernetes/ingress-nginx` controller (archived March 2026), providing role-oriented traffic management and clean separation between cluster-level NLB infrastructure and application `HTTPRoute`s.
+* **GitOps Delivery & Spot Resilience (`03-workloads/`):** ArgoCD continuously reconciles the `podinfo` workload from Git (`prune: true`, `selfHeal: true`). The workload pairs a `HorizontalPodAutoscaler` (backed by `metrics-server`), a `PodDisruptionBudget` (`minAvailable: 1`) to survive Spot node interruptions, zone topology spread constraints, non-root/read-only container security contexts, and a namespace-scoped `NetworkPolicy`.
 * **Right-Sized Observability:** `kube-prometheus-stack` is tuned with explicit CPU/memory requests (`100m`/`256Mi` for Grafana, `200m`/`512Mi` for Prometheus) and a 2-day retention window so Prometheus and Grafana run smoothly alongside ingress and cluster DaemonSets without memory pressure.
 * **Automated IaC Quality & Security Gates:** GitHub Actions runs `terraform fmt -check`, `terraform validate`, `tflint`, and `trivy` configuration scanning across both layers on every push and pull request.
 
@@ -106,7 +115,7 @@ kubectl get nodes -o wide
 ```
 
 ### 3. Bootstrap Layer 2 (`02-platform-addons`)
-Deploys **Envoy Gateway** (creating `GatewayClass`, `Gateway`, and an internet-facing AWS Network Load Balancer) and `kube-prometheus-stack` (~3–4 minutes):
+Deploys **Envoy Gateway** (creating `GatewayClass`, `Gateway`, and an internet-facing AWS Network Load Balancer), **ArgoCD** (which automatically syncs `03-workloads/podinfo`), **metrics-server**, and **kube-prometheus-stack** (~4–5 minutes):
 
 ```bash
 cd ../02-platform-addons
@@ -114,19 +123,32 @@ terraform init
 terraform apply
 ```
 
-Verify Gateway NLB provisioning and monitoring pods:
+Verify Gateway NLB provisioning, ArgoCD sync, and workload health:
 ```bash
 kubectl get gateway -n envoy-gateway-system
 kubectl get svc -n envoy-gateway-system
-kubectl get pods -n monitoring
+kubectl get applications -n argocd
+kubectl get pods,hpa,pdb -n apps
 ```
 
-### 4. Access Grafana Telemetry
-Port-forward the Grafana service locally and log in (`admin` / `admin`):
+Test the live `podinfo` endpoint through the AWS NLB:
+```bash
+NLB_HOST=$(kubectl get gateway public-gateway -n envoy-gateway-system -o jsonpath='{.status.addresses[0].value}')
+curl -i "http://${NLB_HOST}/"
+```
+
+### 4. Access Grafana & ArgoCD UIs
+Port-forward Grafana (`admin` / `admin`):
 ```bash
 kubectl port-forward -n monitoring svc/kube-prometheus-stack-grafana 3000:80
 ```
 Open `http://localhost:3000` and navigate to **Dashboards → Kubernetes / Compute Resources / Cluster**.
+
+Port-forward ArgoCD (`admin` / initial secret):
+```bash
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d
+kubectl port-forward -n argocd svc/argocd-server 8080:80
+```
 
 ![Grafana Kubernetes Cluster Overview](docs/grafana_k8s_overview.png)
 
@@ -149,6 +171,6 @@ terraform destroy
 ## Roadmap / Next Iterations
 
 * [x] Add GitHub Actions CI (`terraform fmt`, `validate`, `tflint`, `trivy`)
-* [ ] Add GitOps with **ArgoCD** + sample microservice (`03-workloads/`), `Ingress`, `metrics-server` + HPA, `PodDisruptionBudget`, and `NetworkPolicy`
+* [x] Add GitOps with **ArgoCD** + sample microservice (`03-workloads/`), `HTTPRoute`, `metrics-server` + HPA, `PodDisruptionBudget`, and `NetworkPolicy`
 * [ ] Wire **External Secrets Operator (ESO)** with **EKS Pod Identity** to pull Grafana/app secrets from AWS Secrets Manager
 * [ ] Migrate local Terraform state to a remote S3 backend with state locking
